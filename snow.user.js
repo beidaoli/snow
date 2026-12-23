@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         冬日网页雪檐 · Winter Snow Eaves
 // @namespace    https://tampermonkey.net/winter-snow-eaves
-// @version      4.0.0
-// @description  无描边扁平插画风：圆角积雪、百变配饰小雪人（随落雪长大与半掩埋）、错落圆润冰凌帘风铃、Mac触控板按压画雾与切屏慢结霜
+// @version      4.2.0
+// @description  无描边扁平插画风：丝滑玻璃薄水膜画雾（1.3秒轻快散雾）、百变配饰小雪人（随落雪长大与半掩埋）、圆润冰凌帘风铃与切屏慢结霜
 // @author       Gemini & You
 // @match        *://*/*
 // @run-at       document-idle
@@ -39,9 +39,8 @@
 
   const BIN_SIZE = 3;
   const MAX_SNOW_HEIGHT = 23;
-  const IDLE_FROST_MS = 45000; // 45秒静置（支持后台累计，切回前台后才开始缓慢结霜）
+  const IDLE_FROST_MS = 45000;
 
-  // 扁平插画莫兰迪配色池（无描边纯色块搭配）
   const SCARF_COLORS = ['#e07a5f', '#5e81ac', '#81b29a', '#e9c46a', '#d48c9e', '#6d9dc5'];
   const HAT_STYLES = ['none', 'beanie', 'bucket', 'tophat', 'earmuffs', 'twig'];
   const CHIME_NOTES = [987.77, 1046.5, 1174.66, 1318.51, 1567.98, 1760.0, 1975.53, 2093.0];
@@ -63,17 +62,21 @@
     roofList: [],
     mouse: { x: -999, y: -999, vx: 0, vy: 0, lastX: -999, lastY: -999 },
     rolling: null,
-    suppressNextClick: false,
+    suppressClickUntil: 0,
     frost: {
       opacity: 0,
       target: 0,
       manual: false,
       melting: false,
-      drawing: false, // 仅在按下触控板/鼠标左键时才擦雾画画
-      pendingOnReturn: false, // 后台超时标记：切回屏幕时再从0开始慢慢结霜
+      drawing: false,
+      pointerId: null,
+      startX: 0,
+      startY: 0,
+      dragMoved: false,
+      activePoints: [],
+      needsRedraw: false,
+      pendingOnReturn: false,
       lastActiveWallTime: Date.now(),
-      lastDrawX: null,
-      lastDrawY: null,
     },
     needsPositionSync: false,
     rafId: 0,
@@ -101,7 +104,7 @@
     const ac = ensureAudio();
     if (!ac) return;
     const nowMs = performance.now();
-    if (nowMs - lastChimeTime < 32) return; // 连续扫一排冰凌时做微节流，形成悦耳琶音而不破音
+    if (nowMs - lastChimeTime < 32) return;
     lastChimeTime = nowMs;
 
     const now = ac.currentTime;
@@ -157,7 +160,7 @@
   }
 
   // ==========================================
-  // 2. 全屏穿透画布 + 柔和渐变玻璃霜雾层
+  // 2. 全屏画布 + 三层薄水膜霜雾绘制引擎（底雾层 + 烘焙擦痕层 + 半透水痕合成层）
   // ==========================================
   const canvas = document.createElement('canvas');
   Object.assign(canvas.style, {
@@ -172,102 +175,189 @@
   document.documentElement.appendChild(canvas);
   const ctx = canvas.getContext('2d');
 
-  const frostCanvas = document.createElement('canvas');
-  const frostCtx = frostCanvas.getContext('2d');
+  const FROST_SCALE = 0.6;
+  const frostBaseCanvas = document.createElement('canvas');
+  const frostBaseCtx = frostBaseCanvas.getContext('2d');
 
-  function rebuildFrostLayer() {
-    const fw = Math.max(360, Math.floor(state.vw * 0.55));
-    const fh = Math.max(220, Math.floor(state.vh * 0.55));
-    frostCanvas.width = fw;
-    frostCanvas.height = fh;
-    frostCtx.clearRect(0, 0, fw, fh);
+  const frostBakedCanvas = document.createElement('canvas');
+  const frostBakedCtx = frostBakedCanvas.getContext('2d');
 
-    // 中心也带一层薄薄的可画白雾（确保在屏幕中间也能痛快画笑脸），四周边缘更浓厚
+  const frostDisplayCanvas = document.createElement('canvas');
+  const frostDisplayCtx = frostDisplayCanvas.getContext('2d');
+
+  // 单次绘制整条平滑贝塞尔擦除轨迹（无中间端点重复叠加）
+  function strokeSmoothWipePath(targetCtx, points, scaleX, scaleY) {
+    if (!points || points.length === 0) return;
+    const avgScale = (scaleX + scaleY) * 0.5;
+    const coreWidth = 24 * avgScale;
+    const featherBlur = 14 * avgScale;
+
+    targetCtx.save();
+    targetCtx.lineCap = 'round';
+    targetCtx.lineJoin = 'round';
+    targetCtx.lineWidth = coreWidth;
+    targetCtx.strokeStyle = '#000000';
+    targetCtx.fillStyle = '#000000';
+    targetCtx.shadowColor = '#000000';
+    targetCtx.shadowBlur = featherBlur;
+
+    targetCtx.beginPath();
+    if (points.length === 1) {
+      targetCtx.arc(points[0].x * scaleX, points[0].y * scaleY, coreWidth * 0.5, 0, Math.PI * 2);
+      targetCtx.fill();
+    } else if (points.length === 2) {
+      targetCtx.moveTo(points[0].x * scaleX, points[0].y * scaleY);
+      targetCtx.lineTo(points[1].x * scaleX, points[1].y * scaleY);
+      targetCtx.stroke();
+    } else {
+      targetCtx.moveTo(points[0].x * scaleX, points[0].y * scaleY);
+      for (let i = 1; i < points.length - 1; i++) {
+        const cx = points[i].x * scaleX;
+        const cy = points[i].y * scaleY;
+        const midX = (points[i].x + points[i + 1].x) * 0.5 * scaleX;
+        const midY = (points[i].y + points[i + 1].y) * 0.5 * scaleY;
+        targetCtx.quadraticCurveTo(cx, cy, midX, midY);
+      }
+      const last = points[points.length - 1];
+      targetCtx.lineTo(last.x * scaleX, last.y * scaleY);
+      targetCtx.stroke();
+    }
+    targetCtx.restore();
+  }
+
+  // 合成擦痕与底雾：擦过的地方保留约 28% 的薄薄玻璃水汽余韵，且多笔交叉处均匀无黑印
+  function refreshFrostDisplay() {
+    const fw = frostDisplayCanvas.width;
+    const fh = frostDisplayCanvas.height;
+    if (!fw || !fh) return;
+
+    // 1. 先将历史笔迹与当前正在拖动的笔迹合并到统一纯黑蒙版（交叉处封顶为 1）
+    frostDisplayCtx.clearRect(0, 0, fw, fh);
+    frostDisplayCtx.globalCompositeOperation = 'source-over';
+    frostDisplayCtx.globalAlpha = 1;
+    frostDisplayCtx.drawImage(frostBakedCanvas, 0, 0);
+
+    if (state.frost.activePoints.length > 0) {
+      strokeSmoothWipePath(frostDisplayCtx, state.frost.activePoints, fw / state.vw, fh / state.vh);
+    }
+
+    // 2. 以 0.72 的最大擦除力度反向铺入底雾
+    frostDisplayCtx.globalCompositeOperation = 'source-out';
+    frostDisplayCtx.globalAlpha = 0.72;
+    frostDisplayCtx.drawImage(frostBaseCanvas, 0, 0);
+
+    // 3. 补回擦不掉的 28% 均匀薄水膜底韵（0.72 + 0.28 = 1.0，未擦区域保持原始浓度）
+    frostDisplayCtx.globalCompositeOperation = 'destination-over';
+    frostDisplayCtx.globalAlpha = 0.28;
+    frostDisplayCtx.drawImage(frostBaseCanvas, 0, 0);
+
+    frostDisplayCtx.globalCompositeOperation = 'source-over';
+    frostDisplayCtx.globalAlpha = 1;
+    state.frost.needsRedraw = false;
+  }
+
+  function paintBaseFrostTexture(fw, fh) {
+    frostBaseCtx.clearRect(0, 0, fw, fh);
+
     const cx = fw * 0.5;
     const cy = fh * 0.5;
     const innerR = Math.min(fw, fh) * 0.1;
     const outerR = Math.hypot(cx, cy);
 
-    const grad = frostCtx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
-    grad.addColorStop(0, 'rgba(238, 245, 253, 0.44)');
-    grad.addColorStop(0.55, 'rgba(234, 243, 252, 0.68)');
+    const grad = frostBaseCtx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+    grad.addColorStop(0, 'rgba(238, 245, 253, 0.46)');
+    grad.addColorStop(0.55, 'rgba(234, 243, 252, 0.70)');
     grad.addColorStop(1, 'rgba(224, 237, 250, 0.90)');
 
-    frostCtx.fillStyle = grad;
-    frostCtx.fillRect(0, 0, fw, fh);
+    frostBaseCtx.fillStyle = grad;
+    frostBaseCtx.fillRect(0, 0, fw, fh);
 
-    // 叠加几团柔和的扁平霜云斑块，让雾气有自然呼吸的层次感（无生硬线条）
     for (let i = 0; i < 18; i++) {
       const bx = Math.random() * fw;
       const by = Math.random() * fh;
       const br = 40 + Math.random() * 90;
-      const bGrad = frostCtx.createRadialGradient(bx, by, 2, bx, by, br);
+      const bGrad = frostBaseCtx.createRadialGradient(bx, by, 2, bx, by, br);
       bGrad.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
       bGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      frostCtx.fillStyle = bGrad;
-      frostCtx.beginPath();
-      frostCtx.arc(bx, by, br, 0, Math.PI * 2);
-      frostCtx.fill();
+      frostBaseCtx.fillStyle = bGrad;
+      frostBaseCtx.beginPath();
+      frostBaseCtx.arc(bx, by, br, 0, Math.PI * 2);
+      frostBaseCtx.fill();
     }
   }
 
-  function wipeFrostAt(x, y, prevX, prevY) {
-    if (state.frost.opacity < 0.05) return;
-    const scaleX = frostCanvas.width / state.vw;
-    const scaleY = frostCanvas.height / state.vh;
-    const fx = x * scaleX;
-    const fy = y * scaleY;
+  function rebuildFrostLayer(preserveWipes = false) {
+    const fw = Math.max(360, Math.floor(state.vw * FROST_SCALE));
+    const fh = Math.max(220, Math.floor(state.vh * FROST_SCALE));
 
-    frostCtx.save();
-    frostCtx.globalCompositeOperation = 'destination-out';
-    frostCtx.lineCap = 'round';
-    frostCtx.lineJoin = 'round';
-
-    // 外圈柔化过渡 + 内圈圆润指腹擦痕
-    frostCtx.strokeStyle = 'rgba(0, 0, 0, 0.38)';
-    frostCtx.lineWidth = 26;
-    frostCtx.beginPath();
-    if (prevX !== null && Math.hypot(x - prevX, y - prevY) < 160) {
-      frostCtx.moveTo(prevX * scaleX, prevY * scaleY);
-    } else {
-      frostCtx.moveTo(fx - 0.1, fy - 0.1);
+    let prevBaked = null;
+    if (preserveWipes && frostBakedCanvas.width > 0 && frostBakedCanvas.height > 0) {
+      prevBaked = document.createElement('canvas');
+      prevBaked.width = frostBakedCanvas.width;
+      prevBaked.height = frostBakedCanvas.height;
+      prevBaked.getContext('2d').drawImage(frostBakedCanvas, 0, 0);
     }
-    frostCtx.lineTo(fx, fy);
-    frostCtx.stroke();
 
-    frostCtx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
-    frostCtx.lineWidth = 14;
-    frostCtx.stroke();
-    frostCtx.restore();
+    frostBaseCanvas.width = fw;
+    frostBaseCanvas.height = fh;
+    frostBakedCanvas.width = fw;
+    frostBakedCanvas.height = fh;
+    frostDisplayCanvas.width = fw;
+    frostDisplayCanvas.height = fh;
+
+    paintBaseFrostTexture(fw, fh);
+    frostBakedCtx.clearRect(0, 0, fw, fh);
+    if (prevBaked) {
+      frostBakedCtx.drawImage(prevBaked, 0, 0, fw, fh);
+    }
+    refreshFrostDisplay();
+  }
+
+  function finishFrostStroke() {
+    if (!state.frost.drawing) return;
+    if (state.frost.activePoints.length > 0) {
+      frostBakedCtx.globalCompositeOperation = 'source-over';
+      strokeSmoothWipePath(
+        frostBakedCtx,
+        state.frost.activePoints,
+        frostBakedCanvas.width / state.vw,
+        frostBakedCanvas.height / state.vh
+      );
+      state.frost.activePoints = [];
+      refreshFrostDisplay();
+    }
+    if (state.frost.dragMoved) {
+      state.suppressClickUntil = performance.now() + 120;
+    }
+    state.frost.drawing = false;
+    state.frost.pointerId = null;
+    state.frost.dragMoved = false;
   }
 
   function startSlowFrost(isManual = false) {
-    // 如果当前完全没雾，重新铺设完整雾面并从 0 缓慢浮现
     if (state.frost.opacity < 0.04) {
-      rebuildFrostLayer();
+      state.frost.activePoints = [];
+      rebuildFrostLayer(false);
     }
     state.frost.manual = isManual;
     state.frost.melting = false;
     state.frost.target = 0.92;
-    state.frost.lastDrawX = null;
-    state.frost.lastDrawY = null;
   }
 
   function startSlowMelt() {
+    finishFrostStroke();
     state.frost.lastActiveWallTime = Date.now();
     state.frost.manual = false;
     state.frost.pendingOnReturn = false;
     state.frost.target = 0;
     state.frost.melting = true;
-    state.frost.drawing = false;
   }
 
-  // 监听标签页切后台/切回前台：后台可累计发呆时间，但绝不提前画满，等用户切回屏幕时才慢慢结冰！
   const onVisibilityChange = () => {
     if (!document.hidden) {
       const awayMs = Date.now() - state.frost.lastActiveWallTime;
       if (awayMs >= IDLE_FROST_MS && state.frost.opacity < 0.05) {
-        state.frost.opacity = 0; // 确保从全透明开始，让用户亲眼看到慢慢结霜的过程
+        state.frost.opacity = 0;
         state.frost.pendingOnReturn = true;
         startSlowFrost(false);
       }
@@ -285,7 +375,7 @@
     canvas.width = Math.floor(state.vw * state.dpr);
     canvas.height = Math.floor(state.vh * state.dpr);
     ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
-    if (state.frost.opacity < 0.05) rebuildFrostLayer();
+    rebuildFrostLayer(state.frost.opacity >= 0.05);
     state.needsPositionSync = true;
   }
   resizeCanvas();
@@ -430,7 +520,6 @@
     };
   }
 
-  // 生成自然成簇、长短交替的扁平冰凌帘（不再只有死板的4根尖刺）
   function initIcicleSlots(roof) {
     const slots = [];
     const safeStart = Math.max(12, roof.bL * 0.85 + 4);
@@ -438,10 +527,8 @@
     const span = safeEnd - safeStart;
     if (span < 36) return slots;
 
-    // 按卡片宽度自然排布簇状冰柱（一般一条输入框能长出 10~18 根长短错落的圆润小冰柱）
     let cursor = safeStart + 4 + Math.random() * 14;
     while (cursor < safeEnd - 6 && slots.length < 22) {
-      // 每次生成一小簇（2~4根挨得近、高矮起伏的冰凌），簇与簇之间留一点呼吸间距
       const clusterSize = 2 + Math.floor(Math.random() * 3);
       for (let c = 0; c < clusterSize && cursor < safeEnd - 6; c++) {
         const isTall = c === 1 || Math.random() < 0.35;
@@ -451,8 +538,8 @@
           len: 0,
           maxLen,
           width: isTall ? 5.2 + Math.random() * 2.4 : 3.8 + Math.random() * 1.8,
-          growRate: 0.038 + Math.random() * 0.032, // 凝结速度大幅提升，不用苦等
-          threshold: 2.2 + Math.random() * 2.0,    // 顶部有一薄层积雪就开始慢慢长
+          growRate: 0.038 + Math.random() * 0.032,
+          threshold: 2.2 + Math.random() * 2.0,
           cooldown: 0,
         });
         cursor += 6.5 + Math.random() * 6;
@@ -536,7 +623,7 @@
       heights: new Float32Array(bins),
       baseDrop: new Float32Array(bins),
       capProfile: new Float32Array(bins),
-      figures: [], // 纯雪球与百变小雪人
+      figures: [],
       icicles: [],
       lastSeen: performance.now(),
     };
@@ -691,7 +778,6 @@
     h[0] *= 0.4;
     h[len - 1] *= 0.4;
 
-    // 屋檐底部冰凌快速自然生长：只要卡片底边不在屏幕最底端（留够14px空间，兼容底部Gemini聊天框！）就能长出来
     if (roof.bottom < state.vh - 14 && roof.height < 420) {
       for (const ic of roof.icicles) {
         if (ic.cooldown > 0) {
@@ -699,7 +785,6 @@
           continue;
         }
         const bin = Math.min(len - 1, Math.max(0, Math.floor(ic.relX / BIN_SIZE)));
-        // 取周围小范围平均积雪，避免因为刚刚滚了雪球导致局部清零就不长冰凌
         const nearSnow = Math.max(
           h[bin] || 0,
           h[Math.max(0, bin - 3)] || 0,
@@ -806,7 +891,7 @@
   }
 
   // ==========================================
-  // 5. 百变小雪人属性生成器 + 手势交互（按压画雾 / 滚雪球 / 敲冰凌）
+  // 5. 捕获阶段 PointerEvent 全接管（丝滑连续画雾、滚雪球与敲冰凌）
   // ==========================================
   function createSnowmanTraits(baseSnowAtBirth = 0) {
     return {
@@ -817,7 +902,7 @@
       mood: Math.random() < 0.55 ? 'smile' : 'calm',
       headTilt: (Math.random() - 0.5) * 0.22,
       dir: Math.random() < 0.5 ? 1 : -1,
-      birthSnow: baseSnowAtBirth, // 记录诞生时的积雪厚度，后续积雪上涨会逐渐温柔半掩埋它！
+      birthSnow: baseSnowAtBirth,
     };
   }
 
@@ -865,295 +950,298 @@
     }
   }
 
-  // 按下触控板 / 鼠标左键：
-  // 1) 若命中屋檐积雪 -> 优先滚雪球
-  // 2) 若屏幕上有雾气（且未点在输入框/按钮交互控件上） -> 进入按压涂鸦画雾模式（不会在仅仅移动光标时误擦雾气！）
-  window.addEventListener(
-    'mousedown',
-    (e) => {
-      if (!state.active || e.button !== 0 || panel.contains(e.target)) return;
+  const onDragOrSelectStart = (e) => {
+    if (!state.active) return;
+    if (state.frost.drawing || state.rolling) {
+      e.preventDefault();
+    }
+  };
 
-      const hit = findSnowHit(e.clientX, e.clientY, e.altKey);
-      if (hit && hit.figIndex < 0 && hit.roof.figures.length < 8) {
-        state.rolling = {
-          roof: hit.roof,
-          startX: e.clientX,
-          relX: e.clientX - hit.roof.left,
-          lastBin: Math.floor((e.clientX - hit.roof.left) / BIN_SIZE),
-          radius: 5.0,
-          dragging: false,
-        };
+  const onPointerDown = (e) => {
+    if (!state.active || e.button !== 0 || panel.contains(e.target)) return;
+
+    const hit = findSnowHit(e.clientX, e.clientY, e.altKey);
+    if (hit && hit.figIndex < 0 && hit.roof.figures.length < 8) {
+      state.rolling = {
+        pointerId: e.pointerId,
+        roof: hit.roof,
+        startX: e.clientX,
+        relX: e.clientX - hit.roof.left,
+        lastBin: Math.floor((e.clientX - hit.roof.left) / BIN_SIZE),
+        radius: 5.0,
+        dragging: false,
+      };
+      e.preventDefault();
+      return;
+    }
+
+    if (state.frost.opacity > 0.08 && !hit) {
+      state.frost.drawing = true;
+      state.frost.pointerId = e.pointerId;
+      state.frost.startX = e.clientX;
+      state.frost.startY = e.clientY;
+      state.frost.dragMoved = false;
+      state.frost.activePoints = [{ x: e.clientX, y: e.clientY }];
+      state.frost.needsRedraw = true;
+
+      const target = e.target;
+      const isEditableField =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest && target.closest('input, textarea, select, [contenteditable="true"]')));
+
+      if (!isEditableField) {
         e.preventDefault();
+      }
+    }
+  };
+
+  const onPointerMove = (e) => {
+    if (!state.active) return;
+
+    if (state.frost.drawing && e.pointerId === state.frost.pointerId) {
+      if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+        finishFrostStroke();
         return;
       }
+      const samples = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null;
+      const list = samples && samples.length > 0 ? samples : [e];
+      const pts = state.frost.activePoints;
 
-      // 雾气存在时，按下触控板即可在任意空白处画雾（若直接点在输入框/链接上则放行原操作）
-      if (state.frost.opacity > 0.08 && !hit) {
-        const tag = e.target && e.target.tagName;
-        const isInteractiveTarget =
-          tag === 'INPUT' ||
-          tag === 'TEXTAREA' ||
-          tag === 'BUTTON' ||
-          tag === 'A' ||
-          (e.target && (e.target.isContentEditable || e.target.closest('button, a, input, textarea, [contenteditable="true"]')));
-
-        state.frost.drawing = true;
-        state.frost.lastDrawX = e.clientX;
-        state.frost.lastDrawY = e.clientY;
-        wipeFrostAt(e.clientX, e.clientY, null, null);
-
-        // 在非输入控件上按压画画时阻止网页误选文字
-        if (!isInteractiveTarget) {
-          e.preventDefault();
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        if (!state.frost.dragMoved && Math.hypot(s.clientX - state.frost.startX, s.clientY - state.frost.startY) > 5) {
+          state.frost.dragMoved = true;
+          try {
+            window.getSelection()?.removeAllRanges();
+          } catch (_) {}
+        }
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(s.clientX - last.x, s.clientY - last.y) >= 1.8) {
+          pts.push({ x: s.clientX, y: s.clientY });
+          state.frost.needsRedraw = true;
         }
       }
-    },
-    true
-  );
+    } else if (state.frost.opacity < 0.02 && state.frost.target === 0) {
+      state.frost.lastActiveWallTime = Date.now();
+    }
 
-  window.addEventListener(
-    'mousemove',
-    (e) => {
-      if (!state.active) return;
+    if (state.mouse.lastX > -900) {
+      state.mouse.vx = (e.clientX - state.mouse.lastX) * 0.32;
+      state.mouse.vy = (e.clientY - state.mouse.lastY) * 0.32;
+    }
+    state.mouse.x = e.clientX;
+    state.mouse.y = e.clientY;
 
-      if (state.mouse.lastX > -900) {
-        state.mouse.vx = (e.clientX - state.mouse.lastX) * 0.32;
-        state.mouse.vy = (e.clientY - state.mouse.lastY) * 0.32;
+    if (state.rolling && e.pointerId === state.rolling.pointerId) {
+      if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+        finishRollingSnowball();
+        return;
       }
-      state.mouse.x = e.clientX;
-      state.mouse.y = e.clientY;
-
-      // 仅在按下触控板/左键拖动时才擦除雾气涂鸦！普通移动光标绝不破坏雾面
-      if (state.frost.drawing && state.frost.opacity > 0.06) {
-        wipeFrostAt(e.clientX, e.clientY, state.frost.lastDrawX, state.frost.lastDrawY);
-        state.frost.lastDrawX = e.clientX;
-        state.frost.lastDrawY = e.clientY;
-      } else if (state.frost.opacity < 0.02 && state.frost.target === 0) {
-        state.frost.lastActiveWallTime = Date.now();
+      const roll = state.rolling;
+      const roof = roll.roof;
+      if (Math.abs(e.clientX - roll.startX) > 5) {
+        roll.dragging = true;
       }
+      if (roll.dragging) {
+        const margin = Math.max(10, Math.min(roof.rL, roof.rR) * 0.4);
+        roll.relX = Math.max(margin, Math.min(roof.width - margin, e.clientX - roof.left));
+        const curBin = Math.min(roof.bins - 1, Math.max(0, Math.floor(roll.relX / BIN_SIZE)));
 
-      // A. 手推滚雪球
-      if (state.rolling) {
-        const roll = state.rolling;
-        const roof = roll.roof;
-        if (Math.abs(e.clientX - roll.startX) > 5) {
-          roll.dragging = true;
-        }
-        if (roll.dragging) {
-          const margin = Math.max(10, Math.min(roof.rL, roof.rR) * 0.4);
-          roll.relX = Math.max(margin, Math.min(roof.width - margin, e.clientX - roof.left));
-          const curBin = Math.min(roof.bins - 1, Math.max(0, Math.floor(roll.relX / BIN_SIZE)));
-
-          const minB = Math.min(roll.lastBin, curBin);
-          const maxB = Math.max(roll.lastBin, curBin);
-          let gathered = 0;
-          for (let b = minB; b <= maxB; b++) {
-            const avail = roof.heights[b];
-            if (avail > 0.5) {
-              const take = avail * 0.72;
-              roof.heights[b] -= take;
-              gathered += take;
-            }
+        const minB = Math.min(roll.lastBin, curBin);
+        const maxB = Math.max(roll.lastBin, curBin);
+        let gathered = 0;
+        for (let b = minB; b <= maxB; b++) {
+          const avail = roof.heights[b];
+          if (avail > 0.5) {
+            const take = avail * 0.72;
+            roof.heights[b] -= take;
+            gathered += take;
           }
-          const distBins = Math.abs(curBin - roll.lastBin);
-          roll.radius = Math.min(15.5, roll.radius + gathered * 0.055 + distBins * 0.06);
-          roll.lastBin = curBin;
         }
-        state.mouse.lastX = e.clientX;
-        state.mouse.lastY = e.clientY;
-        return;
+        const distBins = Math.abs(curBin - roll.lastBin);
+        roll.radius = Math.min(15.5, roll.radius + gathered * 0.055 + distBins * 0.06);
+        roll.lastBin = curBin;
       }
+      state.mouse.lastX = e.clientX;
+      state.mouse.lastY = e.clientY;
+      return;
+    }
 
-      const speed = Math.hypot(state.mouse.vx, state.mouse.vy);
-
-      // B. 扫雪与连绵扫断冰凌帘
-      if (speed > 3.2) {
-        for (const roof of state.roofList) {
-          if (e.clientX >= roof.left - 8 && e.clientX <= roof.right + 8) {
-            if (speed > 4.6 && e.clientX >= roof.left && e.clientX <= roof.right) {
-              const bin = Math.floor((e.clientX - roof.left) / BIN_SIZE);
-              if (bin >= 0 && bin < roof.bins) {
-                const h = roof.heights[bin] || 0;
-                const baseY = roof.top + roof.baseDrop[bin];
-                if (h > 1.4 && Math.abs(e.clientY - (baseY - h * 0.5)) < 15) {
-                  for (let k = -4; k <= 4; k++) {
-                    const idx = bin + k;
-                    if (idx >= 0 && idx < roof.bins && roof.heights[idx] > 0.5) {
-                      roof.heights[idx] -= roof.heights[idx] * 0.52;
-                      if (state.bursts.length < 240) {
-                        state.bursts.push({
-                          x: roof.left + idx * BIN_SIZE,
-                          y: roof.top + roof.baseDrop[idx] - roof.heights[idx],
-                          vx: state.mouse.vx * (0.35 + Math.random() * 0.35),
-                          vy: -Math.abs(state.mouse.vx) * 0.16 - Math.random() * 1.2,
-                          r: 1.0 + Math.random() * 1.2,
-                          alpha: 0.78,
-                        });
-                      }
+    const speed = Math.hypot(state.mouse.vx, state.mouse.vy);
+    if (speed > 3.2) {
+      for (const roof of state.roofList) {
+        if (e.clientX >= roof.left - 8 && e.clientX <= roof.right + 8) {
+          if (speed > 4.6 && e.clientX >= roof.left && e.clientX <= roof.right) {
+            const bin = Math.floor((e.clientX - roof.left) / BIN_SIZE);
+            if (bin >= 0 && bin < roof.bins) {
+              const h = roof.heights[bin] || 0;
+              const baseY = roof.top + roof.baseDrop[bin];
+              if (h > 1.4 && Math.abs(e.clientY - (baseY - h * 0.5)) < 15) {
+                for (let k = -4; k <= 4; k++) {
+                  const idx = bin + k;
+                  if (idx >= 0 && idx < roof.bins && roof.heights[idx] > 0.5) {
+                    roof.heights[idx] -= roof.heights[idx] * 0.52;
+                    if (state.bursts.length < 240) {
+                      state.bursts.push({
+                        x: roof.left + idx * BIN_SIZE,
+                        y: roof.top + roof.baseDrop[idx] - roof.heights[idx],
+                        vx: state.mouse.vx * (0.35 + Math.random() * 0.35),
+                        vy: -Math.abs(state.mouse.vx) * 0.16 - Math.random() * 1.2,
+                        r: 1.0 + Math.random() * 1.2,
+                        alpha: 0.78,
+                      });
                     }
                   }
                 }
               }
             }
+          }
 
-            // 用鼠标轨迹线段判定扫断冰凌，快速一挥整排清脆掉落不漏判
-            for (const ic of roof.icicles) {
-              if (ic.len >= 4) {
-                const ix = roof.left + ic.relX;
-                const iy = roof.bottom + ic.len * 0.5;
-                const prevX = state.mouse.lastX;
-                const crossedX =
-                  Math.abs(e.clientX - ix) < 12 ||
-                  (prevX > -900 && ((prevX <= ix && e.clientX >= ix) || (prevX >= ix && e.clientX <= ix)));
-                if (crossedX && Math.abs(e.clientY - iy) < ic.len * 0.75 + 12) {
-                  breakIcicle(roof, ic, state.mouse.vx);
-                }
+          for (const ic of roof.icicles) {
+            if (ic.len >= 4) {
+              const ix = roof.left + ic.relX;
+              const iy = roof.bottom + ic.len * 0.5;
+              const prevX = state.mouse.lastX;
+              const crossedX =
+                Math.abs(e.clientX - ix) < 12 ||
+                (prevX > -900 && ((prevX <= ix && e.clientX >= ix) || (prevX >= ix && e.clientX <= ix)));
+              if (crossedX && Math.abs(e.clientY - iy) < ic.len * 0.75 + 12) {
+                breakIcicle(roof, ic, state.mouse.vx);
               }
             }
           }
         }
       }
+    }
 
-      state.mouse.lastX = e.clientX;
-      state.mouse.lastY = e.clientY;
-    },
-    { passive: true }
-  );
+    state.mouse.lastX = e.clientX;
+    state.mouse.lastY = e.clientY;
+  };
 
-  window.addEventListener(
-    'mouseup',
-    () => {
-      if (state.frost.drawing) {
-        state.frost.drawing = false;
-        state.frost.lastDrawX = null;
-        state.frost.lastDrawY = null;
+  function finishRollingSnowball() {
+    if (!state.rolling) return;
+    const roll = state.rolling;
+    state.rolling = null;
+
+    if (!roll.dragging) return;
+    state.suppressClickUntil = performance.now() + 120;
+
+    const roof = roll.roof;
+    const bin = Math.min(roof.bins - 1, Math.max(0, Math.floor(roll.relX / BIN_SIZE)));
+    const curSnow = roof.heights[bin] || 0;
+
+    let targetBall = null;
+    for (const fig of roof.figures) {
+      if (fig.type === 'ball' && Math.abs(fig.relX - roll.relX) < fig.r1 + roll.radius + 7) {
+        targetBall = fig;
+        break;
       }
+    }
 
-      if (!state.rolling) return;
-      const roll = state.rolling;
-      state.rolling = null;
+    if (targetBall) {
+      const bigR = Math.max(targetBall.r1, roll.radius);
+      const smallR = Math.min(targetBall.r1, roll.radius);
+      targetBall.type = 'snowman';
+      targetBall.r1 = bigR;
+      targetBall.r2 = Math.max(4.6, Math.min(bigR * 0.82, smallR));
+      targetBall.wobbleV = 0.28;
+      Object.assign(targetBall, createSnowmanTraits(curSnow));
+      playSnowCrunch(1.15);
+    } else {
+      roof.figures.push({
+        type: 'ball',
+        relX: roll.relX,
+        r1: Math.max(5.5, roll.radius),
+        r2: 0,
+        wobble: 0,
+        wobbleV: 0.18,
+        ...createSnowmanTraits(curSnow),
+      });
+      playSnowCrunch(0.92);
+    }
+  }
 
-      if (!roll.dragging) return;
-      state.suppressNextClick = true;
+  const onPointerUp = (e) => {
+    if (state.frost.drawing && (state.frost.pointerId === null || e.pointerId === state.frost.pointerId)) {
+      finishFrostStroke();
+    }
+    if (state.rolling && (state.rolling.pointerId === null || e.pointerId === state.rolling.pointerId)) {
+      finishRollingSnowball();
+    }
+  };
 
-      const roof = roll.roof;
-      const bin = Math.min(roof.bins - 1, Math.max(0, Math.floor(roll.relX / BIN_SIZE)));
-      const curSnow = roof.heights[bin] || 0;
-
-      // 检查落点附近有没有单颗雪球可合体叠成雪人
-      let targetBall = null;
-      for (const fig of roof.figures) {
-        if (fig.type === 'ball' && Math.abs(fig.relX - roll.relX) < fig.r1 + roll.radius + 7) {
-          targetBall = fig;
-          break;
-        }
-      }
-
-      if (targetBall) {
-        const bigR = Math.max(targetBall.r1, roll.radius);
-        const smallR = Math.min(targetBall.r1, roll.radius);
-        targetBall.type = 'snowman';
-        targetBall.r1 = bigR;
-        targetBall.r2 = Math.max(4.6, Math.min(bigR * 0.82, smallR));
-        targetBall.wobbleV = 0.28;
-        Object.assign(targetBall, createSnowmanTraits(curSnow));
-        playSnowCrunch(1.15);
-      } else {
-        roof.figures.push({
-          type: 'ball',
-          relX: roll.relX,
-          r1: Math.max(5.5, roll.radius),
-          r2: 0,
-          wobble: 0,
-          wobbleV: 0.18,
-          ...createSnowmanTraits(curSnow),
-        });
-        playSnowCrunch(0.92);
-      }
-    },
-    true
-  );
-
-  // 单击积雪：直接堆出一个造型百变的完整小雪人（无雪鸭！）；单击已有雪人会换帽子/围巾或开心晃动
-  window.addEventListener(
-    'click',
-    (e) => {
-      if (!state.active || panel.contains(e.target)) return;
-      if (state.suppressNextClick) {
-        state.suppressNextClick = false;
-        e.stopPropagation();
-        e.preventDefault();
-        return;
-      }
-
-      const hit = findSnowHit(e.clientX, e.clientY, e.altKey);
-      if (!hit) return;
-
+  const onClickCapture = (e) => {
+    if (!state.active || panel.contains(e.target)) return;
+    if (performance.now() < state.suppressClickUntil) {
+      state.suppressClickUntil = 0;
       e.stopPropagation();
       e.preventDefault();
+      return;
+    }
 
-      const { roof, figIndex, bin } = hit;
-      if (figIndex >= 0) {
-        const fig = roof.figures[figIndex];
-        if (fig.type === 'ball') {
-          fig.type = 'snowman';
-          fig.r2 = Math.max(4.8, fig.r1 * 0.68);
-          fig.wobbleV = 0.28;
-          playSnowCrunch(1.12);
-        } else {
-          // 轻点已有的小雪人：它会Q弹晃动，并随机换一顶新帽子/配饰！
-          fig.hat = HAT_STYLES[(HAT_STYLES.indexOf(fig.hat) + 1) % HAT_STYLES.length];
-          fig.wobbleV = 0.3;
-          playSnowCrunch(1.25);
-        }
-      } else if (roof.figures.length < 8) {
-        for (let k = -3; k <= 3; k++) {
-          const idx = bin + k;
-          if (idx >= 0 && idx < roof.bins) {
-            roof.heights[idx] = Math.max(1.8, roof.heights[idx] * 0.72);
-          }
-        }
-        const curSnow = roof.heights[bin] || 0;
-        const r1 = 7.2 + Math.random() * 2.8;
-        const r2 = r1 * (0.64 + Math.random() * 0.14);
-        roof.figures.push({
-          type: 'snowman',
-          relX: e.clientX - roof.left,
-          r1,
-          r2,
-          wobble: 0,
-          wobbleV: 0.25,
-          ...createSnowmanTraits(curSnow),
-        });
-        playSnowCrunch(1.08);
-      }
-    },
-    true
-  );
+    const hit = findSnowHit(e.clientX, e.clientY, e.altKey);
+    if (!hit) return;
 
-  // 双击雪人：化作蓬松雪花散开
-  window.addEventListener(
-    'dblclick',
-    (e) => {
-      if (!state.active || panel.contains(e.target)) return;
-      const hit = findSnowHit(e.clientX, e.clientY, false);
-      if (hit && hit.figIndex >= 0) {
-        e.stopPropagation();
-        e.preventDefault();
-        const [removed] = hit.roof.figures.splice(hit.figIndex, 1);
-        const bin = Math.min(hit.roof.bins - 1, Math.max(0, Math.floor(removed.relX / BIN_SIZE)));
-        burstSnowAt(hit.roof.left + removed.relX, hit.roof.top + hit.roof.baseDrop[bin] - 10, 22);
-        playSnowCrunch(0.8);
+    e.stopPropagation();
+    e.preventDefault();
+
+    const { roof, figIndex, bin } = hit;
+    if (figIndex >= 0) {
+      const fig = roof.figures[figIndex];
+      if (fig.type === 'ball') {
+        fig.type = 'snowman';
+        fig.r2 = Math.max(4.8, fig.r1 * 0.68);
+        fig.wobbleV = 0.28;
+        playSnowCrunch(1.12);
+      } else {
+        fig.hat = HAT_STYLES[(HAT_STYLES.indexOf(fig.hat) + 1) % HAT_STYLES.length];
+        fig.wobbleV = 0.3;
+        playSnowCrunch(1.25);
       }
-    },
-    true
-  );
+    } else if (roof.figures.length < 8) {
+      for (let k = -3; k <= 3; k++) {
+        const idx = bin + k;
+        if (idx >= 0 && idx < roof.bins) {
+          roof.heights[idx] = Math.max(1.8, roof.heights[idx] * 0.72);
+        }
+      }
+      const curSnow = roof.heights[bin] || 0;
+      const r1 = 7.2 + Math.random() * 2.8;
+      const r2 = r1 * (0.64 + Math.random() * 0.14);
+      roof.figures.push({
+        type: 'snowman',
+        relX: e.clientX - roof.left,
+        r1,
+        r2,
+        wobble: 0,
+        wobbleV: 0.25,
+        ...createSnowmanTraits(curSnow),
+      });
+      playSnowCrunch(1.08);
+    }
+  };
+
+  const onDblClickCapture = (e) => {
+    if (!state.active || panel.contains(e.target)) return;
+    const hit = findSnowHit(e.clientX, e.clientY, false);
+    if (hit && hit.figIndex >= 0) {
+      e.stopPropagation();
+      e.preventDefault();
+      const [removed] = hit.roof.figures.splice(hit.figIndex, 1);
+      const bin = Math.min(hit.roof.bins - 1, Math.max(0, Math.floor(removed.relX / BIN_SIZE)));
+      burstSnowAt(hit.roof.left + removed.relX, hit.roof.top + hit.roof.baseDrop[bin] - 10, 22);
+      playSnowCrunch(0.8);
+    }
+  };
 
   // ==========================================
   // 6. 无描边扁平插画风绘制（雪人 + 掩埋融合 + 圆头冰晶帘）
   // ==========================================
   function drawSoftSnowball(cx, cy, rx, ry) {
-    // 零勾边！用柔和的冷白到浅冰蓝底部体积渐变与纯白屋檐积雪自然区分层次
     const grad = ctx.createRadialGradient(cx - rx * 0.22, cy - ry * 0.28, rx * 0.15, cx, cy, Math.max(rx, ry) * 1.08);
     grad.addColorStop(0, '#ffffff');
     grad.addColorStop(0.68, '#f5f9ff');
@@ -1167,24 +1255,20 @@
   function drawSnowmanHat(fig, headY, r2) {
     const topY = headY - r2 * 0.86;
     if (fig.hat === 'beanie') {
-      // 圆润毛球针织帽（无描边纯色块）
       ctx.fillStyle = fig.scarf;
       ctx.beginPath();
       ctx.arc(0, topY + r2 * 0.22, r2 * 0.88, Math.PI, 0);
       ctx.closePath();
       ctx.fill();
-      // 翻边帽檐
       ctx.fillStyle = fig.accent;
       ctx.beginPath();
       ctx.roundRect(-r2 * 0.94, topY + r2 * 0.08, r2 * 1.88, r2 * 0.3, r2 * 0.15);
       ctx.fill();
-      // 白色毛绒顶球
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
       ctx.arc(0, topY - r2 * 0.68, r2 * 0.26, 0, Math.PI * 2);
       ctx.fill();
     } else if (fig.hat === 'bucket') {
-      // 可爱倒扣小水桶帽
       ctx.fillStyle = '#e07a5f';
       ctx.beginPath();
       ctx.moveTo(-r2 * 0.72, topY + r2 * 0.18);
@@ -1194,7 +1278,6 @@
       ctx.closePath();
       ctx.fill();
     } else if (fig.hat === 'tophat') {
-      // 扁平插画迷你小礼帽
       ctx.fillStyle = '#3d4f60';
       ctx.beginPath();
       ctx.roundRect(-r2 * 0.95, topY + r2 * 0.05, r2 * 1.9, r2 * 0.22, 2);
@@ -1205,7 +1288,6 @@
       ctx.fillStyle = fig.scarf;
       ctx.fillRect(-r2 * 0.58, topY - r2 * 0.12, r2 * 1.16, r2 * 0.18);
     } else if (fig.hat === 'earmuffs') {
-      // 暖绒小耳罩
       ctx.strokeStyle = fig.scarf;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
@@ -1217,7 +1299,6 @@
       ctx.arc(r2 * 0.98, headY + 0.4, r2 * 0.34, 0, Math.PI * 2);
       ctx.fill();
     } else if (fig.hat === 'twig') {
-      // 头顶长出一小撮嫩绿小呆毛树芽
       ctx.strokeStyle = '#7c5c43';
       ctx.lineWidth = 1.2;
       ctx.lineCap = 'round';
@@ -1237,7 +1318,6 @@
     const curSnow = roof.heights[bin] || 0;
     const baseY = roof.top + roof.baseDrop[bin];
 
-    // 动态掩埋感：如果下雪越来越多（curSnow 超过了它诞生时的雪厚），雪人会慢慢陷进松软的积雪里！
     const extraSnow = Math.max(0, curSnow - (fig.birthSnow || 0));
     const buryDepth = Math.min(fig.r1 * 1.35, extraSnow * 0.68);
     const x = roof.left + fig.relX;
@@ -1253,7 +1333,6 @@
 
     const r1 = fig.r1;
 
-    // 底部与雪地衔接的柔和冷调环境暗影（替代生硬黑边）
     ctx.fillStyle = 'rgba(186, 210, 238, 0.42)';
     ctx.beginPath();
     ctx.ellipse(0, 0.5, r1 * 0.95, 2.4, 0, 0, Math.PI * 2);
@@ -1263,7 +1342,6 @@
       const r2 = fig.r2;
       const armSpan = Math.max(4.5, r1 * 0.62);
 
-      // 小树枝手画在身体两侧后方
       ctx.save();
       ctx.strokeStyle = '#9c7352';
       ctx.lineWidth = 1.4;
@@ -1271,19 +1349,15 @@
       ctx.beginPath();
       ctx.moveTo(-r1 * 0.85, -r1 * 1.05);
       ctx.lineTo(-r1 - armSpan, -r1 - armSpan * 0.78);
-      // 小树杈分叉
       ctx.moveTo(-r1 - armSpan * 0.7, -r1 - armSpan * 0.55);
       ctx.lineTo(-r1 - armSpan * 0.95, -r1 - armSpan * 0.3);
-
       ctx.moveTo(r1 * 0.85, -r1 * 1.05);
       ctx.lineTo(r1 + armSpan, -r1 - armSpan * 0.68);
       ctx.stroke();
       ctx.restore();
 
-      // 胖肚皮大雪球（无描边体积渐变）
       drawSoftSnowball(0, -r1 + 1.8, r1 * 1.08, r1 * 0.94);
 
-      // 肚子上的小纽扣
       if (fig.buttons > 0) {
         ctx.fillStyle = '#64748b';
         ctx.beginPath();
@@ -1292,7 +1366,6 @@
         ctx.fill();
       }
 
-      // 脑袋雪球（带一点歪头杀可爱倾角）
       const headY = -r1 * 1.8 - r2 + 3.4;
       ctx.save();
       ctx.translate(0, headY);
@@ -1300,7 +1373,6 @@
 
       drawSoftSnowball(0, 0, r2 * 1.06, r2 * 0.96);
 
-      // 粉扑扑腮红
       const eyeX = Math.max(1.7, r2 * 0.36);
       ctx.fillStyle = 'rgba(244, 162, 158, 0.52)';
       ctx.beginPath();
@@ -1308,14 +1380,12 @@
       ctx.arc(eyeX * 1.55, r2 * 0.16, Math.max(1.2, r2 * 0.22), 0, Math.PI * 2);
       ctx.fill();
 
-      // 灵动豆豆眼
       ctx.fillStyle = '#334155';
       ctx.beginPath();
       ctx.arc(-eyeX, -r2 * 0.12, Math.max(0.9, r2 * 0.16), 0, Math.PI * 2);
       ctx.arc(eyeX, -r2 * 0.12, Math.max(0.9, r2 * 0.16), 0, Math.PI * 2);
       ctx.fill();
 
-      // 浅浅微笑弧线
       if (fig.mood === 'smile') {
         ctx.strokeStyle = '#475569';
         ctx.lineWidth = 0.95;
@@ -1325,7 +1395,6 @@
         ctx.stroke();
       }
 
-      // 圆润胡萝卜小鼻头
       ctx.fillStyle = '#eb7a53';
       ctx.beginPath();
       ctx.moveTo(0, -0.2);
@@ -1333,11 +1402,9 @@
       ctx.closePath();
       ctx.fill();
 
-      // 百变小帽子/耳罩/树芽
       drawSnowmanHat(fig, 0, r2);
       ctx.restore();
 
-      // 脖颈莫兰迪色小围巾（压在头和身体交界处）
       const neckW = r2 * 0.84;
       ctx.save();
       ctx.strokeStyle = fig.scarf;
@@ -1354,11 +1421,9 @@
       ctx.stroke();
       ctx.restore();
     } else {
-      // 单颗还没叠脑袋的圆润雪团（同样无描边体积渐变，告别乒乓球感）
       drawSoftSnowball(0, -r1 + 1.8, r1 * 1.07, r1 * 0.93);
     }
 
-    // 如果雪人底部正在被新积雪半掩埋，在脚边盖一弯蓬松纯白雪领，完美融进雪地里！
     if (buryDepth > 1.8) {
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
@@ -1370,7 +1435,6 @@
     ctx.restore();
   }
 
-  // 无描边扁平插画风圆润冰凌（水滴圆头 + 半透明冰青渐变 + 纯白竖向内高光）
   function drawSingleFlatIcicle(x, y, w, len) {
     const hw = w * 0.5;
     const tipR = Math.max(0.9, w * 0.18);
@@ -1382,7 +1446,6 @@
 
     ctx.fillStyle = grad;
     ctx.beginPath();
-    // 根部带一点柔和外扩弧度贴住屋檐底边，往下收窄到圆润水滴头
     ctx.moveTo(x - hw * 1.25, y);
     ctx.quadraticCurveTo(x - hw * 0.65, y + len * 0.45, x - tipR, y + len - tipR);
     ctx.arc(x, y + len - tipR, tipR, Math.PI, 0, true);
@@ -1390,7 +1453,6 @@
     ctx.closePath();
     ctx.fill();
 
-    // 扁平插画灵魂：左侧内部一抹干净的纯白圆头高光条（零外框描边）
     if (len > 7) {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.68)';
       ctx.beginPath();
@@ -1448,7 +1510,6 @@
 
       if (end - start >= 2) {
         ctx.save();
-        // 积雪层也去掉上边缘生硬灰线，改用顶部纯白到底部极淡冰蓝的扁平体积渐变
         const snowGrad = ctx.createLinearGradient(0, roof.top - maxH, 0, roof.top + 4);
         snowGrad.addColorStop(0, '#ffffff');
         snowGrad.addColorStop(0.75, '#f7fbff');
@@ -1486,7 +1547,7 @@
   }
 
   // ==========================================
-  // 7. 主渲染循环（含落雪喂大雪人 & 慢呼吸霜雾动画）
+  // 7. 主渲染循环（约 1.3 秒轻快散雾）
   // ==========================================
   function render() {
     if (!state.active || document.fullscreenElement) return;
@@ -1494,7 +1555,6 @@
 
     ctx.clearRect(0, 0, state.vw, state.vh);
 
-    // 1. 慢结霜 & 慢散雾状态机（前台发呆或后台切回时缓慢呼吸浮现）
     if (!document.hidden) {
       const idleWallMs = Date.now() - state.frost.lastActiveWallTime;
       if (!state.frost.manual && !state.frost.melting && !state.frost.pendingOnReturn && idleWallMs >= IDLE_FROST_MS) {
@@ -1503,12 +1563,11 @@
     }
 
     if (state.frost.opacity < state.frost.target) {
-      // 手动点「哈气」约 3.5 秒柔缓漫上来；自然发呆结霜约 9 秒极轻柔爬满
       const step = state.frost.manual ? 0.0045 : 0.0017;
       state.frost.opacity = Math.min(state.frost.target, state.frost.opacity + step);
     } else if (state.frost.opacity > state.frost.target) {
-      // 敲键盘或滚轮散雾约 3.8 秒温柔化开，不突兀闪退
-      state.frost.opacity = Math.max(0, state.frost.opacity - 0.0042);
+      // 散雾提速至 0.012（60Hz 下约 1.3 秒轻柔退散）
+      state.frost.opacity = Math.max(0, state.frost.opacity - 0.012);
       if (state.frost.opacity === 0) {
         state.frost.melting = false;
         state.frost.pendingOnReturn = false;
@@ -1516,13 +1575,15 @@
     }
 
     if (state.frost.opacity > 0.008) {
+      if (state.frost.needsRedraw) {
+        refreshFrostDisplay();
+      }
       ctx.save();
       ctx.globalAlpha = state.frost.opacity;
-      ctx.drawImage(frostCanvas, 0, 0, state.vw, state.vh);
+      ctx.drawImage(frostDisplayCanvas, 0, 0, state.vw, state.vh);
       ctx.restore();
     }
 
-    // 2. 飘雪更新（落到雪人头上会让雪人慢慢吸收变胖一圈！）
     const target = targetFlakeCount();
     while (state.flakes.length < target) state.flakes.push(spawnFlake(false));
     if (state.flakes.length > target) state.flakes.length = target;
@@ -1552,7 +1613,6 @@
         for (let r = 0; r < state.roofList.length; r++) {
           const roof = state.roofList[r];
           if (f.x >= roof.left + 4 && f.x <= roof.right - 4) {
-            // 先检测雪花是不是刚好落在某只小雪人/雪球身上 -> 吸收落雪慢慢长胖！
             for (let g = 0; g < roof.figures.length; g++) {
               const fig = roof.figures[g];
               const fx = roof.left + fig.relX;
@@ -1599,7 +1659,6 @@
       drawFlake(f);
     }
 
-    // 3. 掉落中的无描边圆头小冰凌
     for (let i = state.fallingIcicles.length - 1; i >= 0; i--) {
       const ic = state.fallingIcicles[i];
       ic.vy += 0.13;
@@ -1630,7 +1689,6 @@
       ctx.restore();
     }
 
-    // 4. 飞溅细雪粉
     for (let i = state.bursts.length - 1; i >= 0; i--) {
       const b = state.bursts[i];
       b.vy += 0.055;
@@ -1649,7 +1707,6 @@
       ctx.restore();
     }
 
-    // 5. 绘制冰凌帘 -> 屋檐雪人 -> 屋檐蓬松积雪（先画冰凌再画雪人和顶层掩埋雪，层次浑然一体）
     for (const roof of state.roofList) {
       relaxRoofSnow(roof);
       drawRoofIcicles(roof);
@@ -1659,7 +1716,6 @@
       }
     }
 
-    // 6. 正在手推滚动的无描边雪球实时预览
     if (state.rolling && state.rolling.dragging) {
       const roll = state.rolling;
       const roof = roll.roof;
@@ -1676,7 +1732,7 @@
   }
 
   // ==========================================
-  // 8. 扁平插画风小圆章控制器（图标同步升级为无描边扁平小雪人）
+  // 8. 扁平插画风小圆章控制器
   // ==========================================
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const panel = document.createElement('div');
@@ -1725,7 +1781,6 @@
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
     return node;
   }
-  // 无描边纯扁平色块小雪人图标（戴红毛线帽）
   iconSvg.appendChild(svgEl('circle', { cx: '12', cy: '16.2', r: '5.2', fill: '#ffffff' }));
   iconSvg.appendChild(svgEl('circle', { cx: '12', cy: '9.2', r: '3.8', fill: '#ffffff' }));
   iconSvg.appendChild(svgEl('path', { d: 'M8.5 7.2 A3.6 3.6 0 0 1 15.5 7.2 Z', fill: '#e07a5f' }));
@@ -1817,7 +1872,7 @@
     modeBtn.textContent = modeText[next];
   });
 
-  makeFlatBtn('哈气', '屏幕缓慢结起白雾：移光标不破雾，按下触控板拖动即可写字画画（再点一次或敲键盘慢慢散去）', () => {
+  makeFlatBtn('哈气', '屏幕缓慢结起白雾：按下触控板或鼠标左键拖动即可画出薄水痕笔迹（再点一次或敲键盘轻快散去）', () => {
     if (state.frost.target > 0 || state.frost.opacity > 0.2) {
       startSlowMelt();
     } else {
@@ -1840,7 +1895,7 @@
     soundBtn.style.color = '#1e3a8a';
   }
 
-  makeFlatBtn('拂雪', '抖落所有积雪、冰凌并慢慢散去雾气', () => {
+  makeFlatBtn('拂雪', '抖落所有积雪、冰凌并散去雾气', () => {
     startSlowMelt();
     for (const roof of state.roofList) shedSnowFromRoof(roof, 0.94, 0.5);
   });
@@ -1852,11 +1907,12 @@
   document.documentElement.appendChild(panel);
   applyPanelVisualState();
 
-  let dragState = null;
-  badgeBtn.addEventListener('mousedown', (e) => {
-    if (!state.active) return;
+  let panelDrag = null;
+  const onBadgePointerDown = (e) => {
+    if (!state.active || e.button !== 0) return;
     const rect = panel.getBoundingClientRect();
-    dragState = {
+    panelDrag = {
+      pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       dx: e.clientX - rect.left,
@@ -1864,36 +1920,37 @@
       moved: false,
     };
     e.preventDefault();
-  });
+  };
 
-  window.addEventListener('mousemove', (e) => {
-    if (!dragState) return;
-    if (Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY) > 4) {
-      dragState.moved = true;
+  const onPanelPointerMove = (e) => {
+    if (!panelDrag || e.pointerId !== panelDrag.pointerId) return;
+    if (Math.hypot(e.clientX - panelDrag.startX, e.clientY - panelDrag.startY) > 4) {
+      panelDrag.moved = true;
     }
-    if (dragState.moved) {
+    if (panelDrag.moved) {
       panel.style.right = 'auto';
       panel.style.bottom = 'auto';
-      panel.style.left = `${Math.max(8, Math.min(state.vw - panel.offsetWidth - 8, e.clientX - dragState.dx))}px`;
-      panel.style.top = `${Math.max(8, Math.min(state.vh - panel.offsetHeight - 8, e.clientY - dragState.dy))}px`;
+      panel.style.left = `${Math.max(8, Math.min(state.vw - panel.offsetWidth - 8, e.clientX - panelDrag.dx))}px`;
+      panel.style.top = `${Math.max(8, Math.min(state.vh - panel.offsetHeight - 8, e.clientY - panelDrag.dy))}px`;
     }
-  });
+  };
 
-  window.addEventListener('mouseup', () => {
-    if (!dragState) return;
-    if (!dragState.moved) {
+  const onPanelPointerUp = (e) => {
+    if (!panelDrag || e.pointerId !== panelDrag.pointerId) return;
+    if (!panelDrag.moved) {
       state.collapsed = !state.collapsed;
       applyPanelVisualState();
     }
-    dragState = null;
-  });
+    panelDrag = null;
+  };
 
+  badgeBtn.addEventListener('pointerdown', onBadgePointerDown);
   badgeBtn.addEventListener('click', () => {
     if (!state.active) toggleActive(true);
   });
 
   // ==========================================
-  // 9. 生命周期、慢散雾触发与快捷键
+  // 9. 生命周期与全局事件绑定
   // ==========================================
   function toggleActive(nextState = !state.active, rememberForHost = false) {
     state.active = nextState;
@@ -1907,6 +1964,7 @@
       cancelAnimationFrame(state.rafId);
       state.rafId = requestAnimationFrame(render);
     } else {
+      finishFrostStroke();
       cancelAnimationFrame(state.rafId);
       applyPanelVisualState();
     }
@@ -1946,7 +2004,6 @@
   };
 
   const onKeyDown = (e) => {
-    // 敲任意键盘按键时，雾气在 ~4 秒内缓慢柔和散去
     if (state.frost.opacity > 0 || state.frost.target > 0) startSlowMelt();
     else state.frost.lastActiveWallTime = Date.now();
 
@@ -1978,6 +2035,16 @@
   };
 
   document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pointerdown', onPointerDown, { capture: true });
+  window.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+  window.addEventListener('pointerup', onPointerUp, { capture: true });
+  window.addEventListener('pointercancel', onPointerUp, { capture: true });
+  window.addEventListener('pointermove', onPanelPointerMove, { passive: true });
+  window.addEventListener('pointerup', onPanelPointerUp);
+  window.addEventListener('dragstart', onDragOrSelectStart, { capture: true });
+  window.addEventListener('selectstart', onDragOrSelectStart, { capture: true });
+  window.addEventListener('click', onClickCapture, { capture: true });
+  window.addEventListener('dblclick', onDblClickCapture, { capture: true });
   window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
   window.addEventListener('resize', onScrollOrResize, { passive: true });
   document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -1995,6 +2062,16 @@
     clearInterval(state.scanTimer);
     if (audioCtx) audioCtx.close().catch(() => {});
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pointerdown', onPointerDown, { capture: true });
+    window.removeEventListener('pointermove', onPointerMove, { capture: true });
+    window.removeEventListener('pointerup', onPointerUp, { capture: true });
+    window.removeEventListener('pointercancel', onPointerUp, { capture: true });
+    window.removeEventListener('pointermove', onPanelPointerMove);
+    window.removeEventListener('pointerup', onPanelPointerUp);
+    window.removeEventListener('dragstart', onDragOrSelectStart, { capture: true });
+    window.removeEventListener('selectstart', onDragOrSelectStart, { capture: true });
+    window.removeEventListener('click', onClickCapture, { capture: true });
+    window.removeEventListener('dblclick', onDblClickCapture, { capture: true });
     window.removeEventListener('scroll', onScrollOrResize, { capture: true });
     window.removeEventListener('resize', onScrollOrResize);
     document.removeEventListener('fullscreenchange', onFullscreenChange);
